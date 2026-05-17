@@ -2,11 +2,17 @@
 Token 获取工具 - 独立 GUI
 使用 mitmproxy 拦截微信请求自动获取 UserToken
 """
+# freeze_support 必须在最顶部，防止 PyInstaller 打包后无限弹窗
+import multiprocessing
+multiprocessing.freeze_support()
+
 import os
 import sys
 import threading
 import urllib.request
 import json
+import base64
+from datetime import datetime
 
 from PyQt6 import QtCore, QtWidgets, QtGui, QtSvg
 from PyQt6.QtCore import QThread, pyqtSignal, QByteArray
@@ -16,7 +22,8 @@ from PyQt6.QtWidgets import QApplication, QWidget
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(SCRIPT_DIR, "token.txt")
-AUTHORIZE_URL = "https://app.vocabgo.com/student/#/authorize"
+UA_INFO_FILE = os.path.join(SCRIPT_DIR, "ua_info.json")
+AUTHORIZE_URL = "https://xhbcs.henau.edu.cn"
 
 # ── 颜色 ──────────────────────────────────────────────────────────────────────
 C_PRIMARY      = "#1976D2"
@@ -200,7 +207,7 @@ class MitmWorker(QThread):
             self.log.emit("正在配置系统代理...")
             proxy.enable_proxy()
             self.log.emit("mitmproxy 已启动，监听端口 8888")
-            self.log.emit(f"请在微信中打开授权链接完成授权\n")
+            self.log.emit(f"请在浏览器中打开链接并登录\n")
 
             self._proc = subprocess.Popen(
                 [get_mitmdump_path(), "-s", addon_path,
@@ -252,7 +259,7 @@ class TokenFetcherWindow(QWidget):
         self._auto_init()
 
     def _build_ui(self):
-        self.setWindowTitle("千秋Token获取工具")
+        self.setWindowTitle("晚归签到Token获取工具")
         self.setWindowIcon(svg_icon(SVG_KEY, 32, C_PRIMARY))
         self.setMinimumSize(580, 620)
         self.resize(580, 700)
@@ -269,9 +276,9 @@ class TokenFetcherWindow(QWidget):
         icon_lbl.setPixmap(svg_icon(SVG_KEY, 28, C_PRIMARY).pixmap(28, 28))
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(2)
-        lbl_title = QtWidgets.QLabel("Token 获取工具")
+        lbl_title = QtWidgets.QLabel("晚归签到Token获取工具")
         lbl_title.setObjectName("title")
-        lbl_sub = QtWidgets.QLabel("Qiu_Cidaren · 自动抓取微信授权 Token")
+        lbl_sub = QtWidgets.QLabel("Qiu_Cidaren · 自动抓取授权 Token")
         lbl_sub.setObjectName("subtitle")
         title_col.addWidget(lbl_title)
         title_col.addWidget(lbl_sub)
@@ -294,8 +301,8 @@ class TokenFetcherWindow(QWidget):
 
         steps = [
             (SVG_PLAY, "点击「开始获取」，自动配置系统代理并启动抓包"),
-            (SVG_LINK, "在 PC 微信聊天框发送并点击下方授权链接"),
-            (SVG_CHECK,"完成授权后 Token 自动填入，验证通过后复制使用"),
+            (SVG_LINK, "在浏览器中打开下方链接并登录"),
+            (SVG_CHECK,"登录后 Token 自动填入，验证通过后复制使用"),
         ]
         for svg, text in steps:
             row = QtWidgets.QHBoxLayout()
@@ -403,6 +410,12 @@ class TokenFetcherWindow(QWidget):
         self.btn_verify.setFixedWidth(64)
         self.btn_verify.clicked.connect(self._verify_token)
 
+        self.btn_fetch = QtWidgets.QPushButton("获取")
+        self.btn_fetch.setObjectName("btn_outline")
+        self.btn_fetch.setIcon(svg_icon(SVG_INFO, 14, C_PRIMARY))
+        self.btn_fetch.setFixedWidth(64)
+        self.btn_fetch.clicked.connect(self._fetch_checkin_data)
+
         self.btn_copy_token = QtWidgets.QPushButton("复制")
         self.btn_copy_token.setObjectName("btn_outline")
         self.btn_copy_token.setIcon(svg_icon(SVG_COPY, 14, C_PRIMARY))
@@ -412,13 +425,50 @@ class TokenFetcherWindow(QWidget):
 
         token_row.addWidget(self.token_edit)
         token_row.addWidget(self.btn_verify)
+        token_row.addWidget(self.btn_fetch)
         token_row.addWidget(self.btn_copy_token)
         tl.addLayout(token_row)
 
         self.verify_label = QtWidgets.QLabel("")
         self.verify_label.setFixedHeight(18)
         tl.addWidget(self.verify_label)
+
+        self.token_expiry_label = QtWidgets.QLabel("")
+        self.token_expiry_label.setStyleSheet(f"color: {C_TEXT2}; font-size: 11px;")
+        self.token_expiry_label.setFixedHeight(16)
+        tl.addWidget(self.token_expiry_label)
         root.addWidget(token_card)
+
+        # ── 签到数据卡片 ────────────────────────────────────────────────────
+        checkin_card = QtWidgets.QFrame()
+        checkin_card.setObjectName("card")
+        checkin_layout = QtWidgets.QVBoxLayout(checkin_card)
+        checkin_layout.setContentsMargins(16, 12, 16, 12)
+        checkin_layout.setSpacing(8)
+
+        checkin_hdr = QtWidgets.QHBoxLayout()
+        checkin_sec = QtWidgets.QLabel("签到数据 (JSON)")
+        checkin_sec.setObjectName("section")
+
+        self.btn_copy_json = QtWidgets.QPushButton("复制 JSON")
+        self.btn_copy_json.setObjectName("btn_outline")
+        self.btn_copy_json.setIcon(svg_icon(SVG_COPY, 14, C_PRIMARY))
+        self.btn_copy_json.setFixedWidth(90)
+        self.btn_copy_json.setEnabled(False)
+        self.btn_copy_json.clicked.connect(self._copy_json)
+
+        checkin_hdr.addWidget(checkin_sec)
+        checkin_hdr.addStretch()
+        checkin_hdr.addWidget(self.btn_copy_json)
+        checkin_layout.addLayout(checkin_hdr)
+
+        self.json_text = QtWidgets.QTextBrowser()
+        self.json_text.setObjectName("log")
+        self.json_text.setMaximumHeight(180)
+        self.json_text.setPlaceholderText("等待获取签到数据...")
+        checkin_layout.addWidget(self.json_text)
+
+        root.addWidget(checkin_card)
 
         # ── 操作按钮 ──────────────────────────────────────────────────────
         btn_row = QtWidgets.QHBoxLayout()
@@ -461,6 +511,16 @@ class TokenFetcherWindow(QWidget):
             self.btn_copy_token.setIcon(svg_icon(SVG_COPY, 14, C_PRIMARY))
         ))
 
+    def _copy_json(self):
+        if hasattr(self, '_checkin_json_data'):
+            QApplication.clipboard().setText(self._checkin_json_data)
+            self.btn_copy_json.setText("已复制")
+            self.btn_copy_json.setIcon(svg_icon(SVG_CHECK, 14, C_SUCCESS))
+            QtCore.QTimer.singleShot(1500, lambda: (
+                self.btn_copy_json.setText("复制 JSON"),
+                self.btn_copy_json.setIcon(svg_icon(SVG_COPY, 14, C_PRIMARY))
+            ))
+
     def _append_log(self, msg: str):
         self.log_box.append(msg)
         self.log_box.verticalScrollBar().setValue(
@@ -493,6 +553,10 @@ class TokenFetcherWindow(QWidget):
         self.token_edit.clear()
         self.btn_copy_token.setEnabled(False)
         self.verify_label.setText("")
+        self.token_expiry_label.setText("")
+        self.json_text.clear()
+        self.btn_copy_json.setEnabled(False)
+        self._checkin_json_data = ""
         self._append_log("\n" + "─" * 44)
 
         self._mitm_worker = MitmWorker()
@@ -509,7 +573,12 @@ class TokenFetcherWindow(QWidget):
         self.token_edit.setText(token)
         self.btn_copy_token.setEnabled(True)
         self._append_log("\nToken 获取成功，正在验证有效性...")
+        self._update_token_expiry(token)
         threading.Thread(target=self._do_verify, args=(token,), daemon=True).start()
+
+        # 自动获取签到数据
+        self._append_log("正在获取签到数据...")
+        threading.Thread(target=self._do_fetch_checkin, args=(token,), daemon=True).start()
 
     def _verify_token(self):
         token = self.token_edit.text().strip()
@@ -522,20 +591,128 @@ class TokenFetcherWindow(QWidget):
         self.btn_verify.setEnabled(False)
         threading.Thread(target=self._do_verify, args=(token,), daemon=True).start()
 
+    def _fetch_checkin_data(self):
+        token = self.token_edit.text().strip()
+        if not token:
+            self.json_text.setPlainText("请先填入 Token")
+            return
+
+        self.json_text.setPlainText("正在获取签到数据...")
+        self.btn_fetch.setEnabled(False)
+        threading.Thread(target=self._do_fetch_checkin, args=(token,), daemon=True).start()
+
     def _do_verify(self, token: str):
-        VERIFY_URL = "https://app.vocabgo.com/student/api/Student/Main?timestamp=1704182548197&version=2.6.1.231204&app_type=1"
+        VERIFY_URL = "https://xhbcs.henau.edu.cn/api/checkin/available-rules"
+        headers = {
+            "Host": "xhbcs.henau.edu.cn",
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.73(0x1800492d) NetType/4G Language/zh_CN",
+            "Accept": "application/json, text/plain, */*",
+            "Authorization": f"Bearer {token}",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+            "Referer": "https://xhbcs.henau.edu.cn/",
+            "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+        }
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            req = urllib.request.Request(VERIFY_URL, headers={"UserToken": token})
+            req = urllib.request.Request(VERIFY_URL, headers=headers)
             with opener.open(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                valid = data.get("code") == 1
+                valid = resp.getcode() == 200
         except Exception:
             valid = False
         QtCore.QMetaObject.invokeMethod(
             self, "_on_verify_result",
             QtCore.Qt.ConnectionType.QueuedConnection,
             QtCore.Q_ARG(bool, valid)
+        )
+
+    def _do_fetch_checkin(self, token: str):
+        from datetime import datetime
+        current_date = datetime.now()
+        start_date = current_date.replace(day=1).strftime("%Y-%m-%d")
+        end_date = current_date.strftime("%Y-%m-%d")
+
+        RECORDS_URL = f"https://xhbcs.henau.edu.cn/api/checkin/records?ruleId=1&startDate={start_date}&endDate={end_date}"
+        headers = {
+            "Host": "xhbcs.henau.edu.cn",
+            "Accept": "application/json, text/plain, */*",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.73(0x1800492d) NetType/4G Language/zh_CN",
+            "Authorization": f"Bearer {token}",
+            "Sec-Fetch-Dest": "empty",
+            "Referer": "https://xhbcs.henau.edu.cn/",
+            "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+        }
+
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(RECORDS_URL, headers=headers)
+
+            with opener.open(req, timeout=10) as resp:
+                if resp.getcode() != 200:
+                    result = {"error": f"HTTP {resp.getcode()}"}
+                else:
+                    data = json.loads(resp.read().decode('utf-8'))
+
+                    if data.get("code") != 200:
+                        # 接口返回错误，使用默认模板
+                        result = {
+                            "token": token,
+                            "ruleId": "1",
+                            "latitude": "",
+                            "longitude": "",
+                            "userAgent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.73(0x1800492d) NetType/4G Language/zh_CN",
+                            "deviceModel": "iPhone",
+                            "deviceSystem": "iOS",
+                            "locationAddress": "",
+                            "city": "",
+                            "road": "",
+                            "poi": "",
+                            "_note": f"接口返回错误: {data.get('message', '未知错误')}，请手动填写经纬度等信息"
+                        }
+                    else:
+                        records = data.get("data", [])
+                        if not records:
+                            # 没有签到记录，使用默认模板
+                            result = {
+                                "token": token,
+                                "ruleId": "1",
+                                "latitude": "",
+                                "longitude": "",
+                                "userAgent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.73(0x1800492d) NetType/4G Language/zh_CN",
+                                "deviceModel": "iPhone",
+                                "deviceSystem": "iOS",
+                                "locationAddress": "",
+                                "city": "",
+                                "road": "",
+                                "poi": "",
+                                "_note": "没有找到签到记录，请手动填写经纬度等信息"
+                            }
+                        else:
+                            # 找到签到记录，提取最早的一条
+                            earliest = min(records, key=lambda x: x.get("createTime", ""))
+                            result = {
+                                "token": token,
+                                "ruleId": str(earliest.get("timeWindowId", "1")),
+                                "latitude": str(earliest.get("latitude", "")),
+                                "longitude": str(earliest.get("longitude", "")),
+                                "userAgent": earliest.get("deviceInfo", ""),
+                                "deviceModel": earliest.get("deviceModel", "iPhone").replace("Apple ", ""),
+                                "deviceSystem": earliest.get("deviceSystem", "iOS"),
+                                "locationAddress": earliest.get("locationAddress", ""),
+                                "city": "",
+                                "road": "",
+                                "poi": ""
+                            }
+        except Exception as e:
+            result = {"error": str(e)}
+
+        QtCore.QMetaObject.invokeMethod(
+            self, "_on_fetch_result",
+            QtCore.Qt.ConnectionType.QueuedConnection,
+            QtCore.Q_ARG(str, json.dumps(result, ensure_ascii=False))
         )
 
     @QtCore.pyqtSlot(bool)
@@ -550,14 +727,65 @@ class TokenFetcherWindow(QWidget):
             self.verify_label.setText("Token 已失效，请重新获取")
             self._append_log("Token 已失效")
 
+    @QtCore.pyqtSlot(str)
+    def _on_fetch_result(self, result_json: str):
+        self.btn_fetch.setEnabled(True)
+        try:
+            result = json.loads(result_json)
+            if "error" in result:
+                self.json_text.setPlainText(f"获取失败: {result['error']}")
+                self.btn_copy_json.setEnabled(False)
+            else:
+                json_str = json.dumps(result, indent=2, ensure_ascii=False)
+                self._checkin_json_data = json_str
+                self.json_text.setPlainText(json_str)
+                self.btn_copy_json.setEnabled(True)
+                self._append_log("签到数据获取成功")
+        except Exception as e:
+            self.json_text.setPlainText(f"解析结果失败: {e}")
+            self.btn_copy_json.setEnabled(False)
+
+    def _update_token_expiry(self, token: str):
+        """解析并显示 JWT token 过期时间"""
+        try:
+            parts = token.split('.')
+            if len(parts) != 3:
+                return
+
+            payload = parts[1]
+            padding = 4 - len(payload) % 4
+            if padding != 4:
+                payload += '=' * padding
+
+            decoded = base64.urlsafe_b64decode(payload)
+            payload_data = json.loads(decoded)
+
+            exp_timestamp = payload_data.get('exp')
+            if not exp_timestamp:
+                return
+
+            exp_datetime = datetime.fromtimestamp(exp_timestamp)
+            now = datetime.now()
+            days_remaining = (exp_datetime - now).days
+
+            if days_remaining > 0:
+                self.token_expiry_label.setText(f"Token 有效期至 {exp_datetime.strftime('%Y-%m-%d %H:%M:%S')} (剩余 {days_remaining} 天)")
+                self.token_expiry_label.setStyleSheet(f"color: {C_SUCCESS}; font-size: 11px;")
+            else:
+                self.token_expiry_label.setText(f"Token 已于 {exp_datetime.strftime('%Y-%m-%d %H:%M:%S')} 过期")
+                self.token_expiry_label.setStyleSheet(f"color: {C_ERROR}; font-size: 11px;")
+
+        except Exception as e:
+            self.token_expiry_label.setText(f"无法解析 Token 过期时间")
+            self.token_expiry_label.setStyleSheet(f"color: {C_TEXT2}; font-size: 11px;")
+
     def _on_mitm_finished(self):
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
 
 
+
 if __name__ == "__main__":
-    import multiprocessing
-    multiprocessing.freeze_support()
     app = QApplication(sys.argv)
     win = TokenFetcherWindow()
     win.show()
